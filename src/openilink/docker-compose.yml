@@ -1,0 +1,101 @@
+# ============================================================
+# OpeniLink Hub 0.1.36 (#862, wave89 draft)
+# - Upstream image openilink/openilink-hub:0.1.36 (Hub tag verified
+#   2026-12-17, pool 20261217bc §1: amd64 44,325,768 B
+#   sha256:5e75669814db / arm64 43,310,960 B sha256:0d76d6599319;
+#   pushed 2026-06-18). MIT (see upstream-LICENSE.txt).
+# - Single container, one published port: the web UI (9800
+#   inside the container) at http://<NAS>:19485/. No external
+#   database: SQLite is the upstream default ("default SQLite,
+#   no database to install", README). PostgreSQL / MinIO are
+#   optional production configurations only (DATABASE_URL /
+#   STORAGE_* unset here, so neither is used).
+# - Data directory (upstream source, internal/config/datadir.go):
+#   uid 0 -> /var/lib/openilink-hub; non-root -> $XDG_DATA_HOME
+#   if set, else $HOME/.local/share. So XDG_DATA_HOME=/data pins
+#   the SQLite database to /data/openilink-hub/openilink.db
+#   (DefaultDBPath). HOME=/data is set as well because
+#   os.UserHomeDir() reads $HOME first. STORAGE_PATH=/data/media
+#   selects the local-filesystem media store (main.go: S3 >
+#   local FS > CDN proxy fallback); without it, media would use
+#   the CDN proxy. No other writes outside /data are expected
+#   from the upstream code paths (main.go EnsureDataDir).
+# - SECRET: the upstream default is the fixed literal
+#   "change-me-in-production" (README env table + config.go
+#   flag default). A literal secret must NOT be placed in
+#   compose environment (F10), so the wrapper below generates a
+#   random 48-char secret at first boot, stores it at
+#   /data/secret (mode 600, persists across restarts so sessions
+#   survive), and exports it before exec. The upstream fixed
+#   default is never used.
+# - RP_ORIGIN / RP_ID are deliberately unset: the upstream
+#   defaults are http://localhost:9800 / localhost, and the
+#   README says RP_ORIGIN "must match the browser access".
+#   A NAS IP/hostname cannot be fixed at package time, so
+#   Passkey (WebAuthn) registration may fail when the page is
+#   opened by NAS IP; password login works in that case
+#   (disclosed in .lang; TO CONFIRM at boot check).
+# - No HEALTHCHECK in the upstream Dockerfile and the runtime
+#   image is debian:bookworm-slim (Dockerfile.release; the
+#   alpine Dockerfile is not the published one) with bash but
+#   NO wget/curl/busybox (boot check run 1 proved `command -v
+#   wget` empty and the wget probe exit 127). The compose
+#   therefore uses the ComiXed-precedent bash /dev/tcp probe of
+#   GET / (grep 200). TO CONFIRM at boot check: the probe
+#   exits 0 and GET / 200 unauthenticated.
+# - No secrets are set in environment on purpose: DATABASE_URL,
+#   OAuth (GITHUB_*/LINUXDO_*) and S3/MinIO (STORAGE_ENDPOINT /
+#   STORAGE_*_KEY) are all unset; OAuth and AI auto-reply are
+#   admin-configured features, off by default.
+# - Registry: REGISTRY_ENABLED defaults to true upstream, so the
+#   App Marketplace contacts the remote App Registry by default
+#   to list/install apps (disclosed in .lang / api_disclosure).
+# - Telemetry: TO CONFIRM. The upstream Dockerfile builds the
+#   frontend with VITE_PUBLIC_POSTHOG_* build args; whether the
+#   published 0.1.36 image embeds a PostHog token and reports
+#   usage analytics is NOT verified from the Dockerfile alone.
+#   Do not claim "no telemetry" until the boot check inspects
+#   the built frontend / runtime traffic.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: openilink/openilink-hub:0.1.36
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - HOME=/data
+      - XDG_DATA_HOME=/data
+      - STORAGE_PATH=/data/media
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    ports:
+      - "19485:9800"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        export HOME=/data
+        export XDG_DATA_HOME=/data
+        mkdir -p /data/media
+        if [ ! -f /data/secret ]; then
+          tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 48 > /data/secret
+          chmod 600 /data/secret
+        fi
+        export SECRET="$$(cat /data/secret)"
+        exec oih -listen 0.0.0.0:9800
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9800;printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3;grep -q 200 <&3"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19485
+    protocol: http
